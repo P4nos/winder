@@ -52,6 +52,28 @@ class Wind:
             MotorPosition(motor_id=i, position=0.0, timestamp=datetime.now())
             for i in range(4)
         ]
+        self.progress = {
+            "active": False,
+            "wire_idx": None,
+            "teeth_idx": None,
+            "step": None,
+            "clockwise": None,
+            "turn": 0,
+            "total_turns": self.turns,
+            "completed_teeth": [],
+        }
+
+    def _update_progress(self, **changes):
+        # Replace the whole dict so readers on other threads (the GUI status
+        # endpoint) always see a consistent snapshot without taking a lock.
+        self.progress = {**self.progress, **changes}
+
+    def get_progress(self):
+        return {
+            **self.progress,
+            "winding_config": self.winding_config,
+            "teeth_per_wire": self.num_of_tooth_to_wind,
+        }
 
     def load_config(self, config_path):
         self.config = load_config(config_path)
@@ -288,6 +310,7 @@ class Wind:
             while True:
                 if self.ser.in_waiting:
                     line = self.ser.readline().decode("utf-8").rstrip()
+                    self.logger.debug(f"RX {line}")
                     if len(line) > 2 and line[:3] == f"M{motor_id}P":
                         break
                 if time.monotonic() - start > 1.0:
@@ -530,7 +553,23 @@ class Wind:
             return current_motor2_pos + self.m2_angle_to_prevent_collision
         return current_motor2_pos
 
+    def _update_turn(self, init_motor2_pos, motor2_pos):
+        # One full motor2 revolution is one turn of wire around the tooth.
+        # The target can include an extra half turn to park the wire on the
+        # correct side, so clamp to the configured turn count.
+        turn = int(abs(motor2_pos - init_motor2_pos) // (math.pi * 2))
+        turn = min(turn, self.turns)
+        if turn != self.progress["turn"]:
+            self._update_progress(turn=turn)
+
     def wind_wire(self, teeth_idx: int, clockwise, wind_idx):
+        self._update_progress(
+            teeth_idx=teeth_idx,
+            step=wind_idx,
+            clockwise=clockwise,
+            turn=0,
+            total_turns=self.turns,
+        )
         # rotate motor1
         self.move_to_teeth(teeth_idx)
         self.set_wire_tension(0.5)
@@ -548,6 +587,7 @@ class Wind:
         k = 1.0
         while True:
             motor2_pos = self.get_motor_position(2)
+            self._update_turn(init_motor2_pos, motor2_pos)
             sleep(0.03)
             if (
                 abs(motor2_pos - prev_motor2_pos) >= math.pi * k - 0.01
@@ -566,6 +606,10 @@ class Wind:
                 break
 
         self.move_motor_and_wait(2, target_motor2_pos, 0.1)
+        self._update_progress(
+            turn=self.turns,
+            completed_teeth=self.progress["completed_teeth"] + [teeth_idx],
+        )
 
         self.logger.info(f"Winding teeth {teeth_idx} done")
 
@@ -586,6 +630,22 @@ class Wind:
     def wind(self, wire_idx: int):
         self.logger.info(f"Start winding wire {wire_idx}")
         start_time = time.perf_counter()
+        # Forget this wire's earlier progress (a re-wind) but keep other wires',
+        # and count teeth before `starts_at` as already wound.
+        wire_teeth = self.teeth_index_matrix[wire_idx]
+        completed = [
+            t for t in self.progress["completed_teeth"] if t not in wire_teeth
+        ] + wire_teeth[: self.starts_at]
+        self._update_progress(
+            active=True,
+            wire_idx=wire_idx,
+            teeth_idx=None,
+            step=None,
+            clockwise=None,
+            turn=0,
+            total_turns=self.turns,
+            completed_teeth=completed,
+        )
         try:
             start_teeth_idx = self.get_start_teeth_idx(wire_idx)
             self.move_to_teeth(start_teeth_idx)
@@ -612,7 +672,10 @@ class Wind:
                 self.wind_wire(teeth_idx, clockwise, i)
 
             self.logger.info(f"Winding wire {wire_idx} done")
+            self._update_progress(teeth_idx=None, step=None, clockwise=None)
         finally:
+            # On error/estop the current tooth stays set, showing where it stopped.
+            self._update_progress(active=False)
             elapsed_seconds = time.perf_counter() - start_time
             self.logger.info(
                 f"Wire {wire_idx} winding process time: {elapsed_seconds:.2f}s ({elapsed_seconds / 60:.2f}min)"

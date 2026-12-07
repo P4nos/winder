@@ -247,6 +247,9 @@ def disconnect():
 def status():
     body = state.to_dict()
     wind = state.wind
+    # Progress is plain in-memory state (no serial I/O), so it is safe to read
+    # while a winding operation is running.
+    body["winding"] = wind.get_progress() if wind is not None else None
     if wind is None or state.op_state == OperationState.RUNNING:
         body["positions"] = None
         return body

@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import { api, SettingValue, SettingsResponse, StatusResponse } from "./api";
+import { StatorView } from "./StatorView";
 import "./App.css";
 
 type PendingConfirmation = {
@@ -402,6 +403,13 @@ function App() {
             {status.error && <p className="error">{status.error}</p>}
             <button disabled={busy} onClick={disconnect}>Disconnect</button>
           </section>
+
+          {status.winding && (
+            <section className="card">
+              <h2>Winding progress</h2>
+              <StatorView progress={status.winding} />
+            </section>
+          )}
 
           <section className="card">
             <h2>Wind wires</h2>
