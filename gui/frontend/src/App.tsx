@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import { api, SettingValue, SettingsResponse, StatusResponse } from "./api";
+import { StatorView } from "./StatorView";
 import "./App.css";
 
 type PendingConfirmation = {
@@ -301,6 +302,9 @@ function App() {
   };
 
   const busy = status?.state === "running" || status?.state === "awaiting_confirmation";
+  const offline = !!status?.connected && status.machine_online === false;
+  // Machine actions also need the serial link; Disconnect/Settings only need `busy`.
+  const machineDisabled = busy || offline;
 
   return (
     <div className="app-shell">
@@ -322,8 +326,10 @@ function App() {
             </button>
           </nav>
         </div>
-        <p className={`connection-state ${status?.connected ? "connected" : ""}`}>
-          {status?.connected ? "Machine connected" : "Not connected"}
+        <p
+          className={`connection-state ${offline ? "offline" : status?.connected ? "connected" : ""}`}
+        >
+          {offline ? "Machine off, waiting" : status?.connected ? "Machine connected" : "Not connected"}
         </p>
       </aside>
 
@@ -383,6 +389,16 @@ function App() {
 
       {activeView === "winding" && status?.connected && (
         <>
+          {offline && (
+            <section className="card offline-banner" role="status">
+              <h2>Machine is off or unplugged</h2>
+              <p className="message">
+                It will reconnect automatically when you switch it back on. No need to disconnect.
+                Motor positions restart from the power-on position.
+              </p>
+              {status.link_error && <p className="link-error">{status.link_error}</p>}
+            </section>
+          )}
           <section className="card">
             <h2>Motor positions</h2>
             <div className="positions">
@@ -403,19 +419,26 @@ function App() {
             <button disabled={busy} onClick={disconnect}>Disconnect</button>
           </section>
 
+          {status.winding && (
+            <section className="card">
+              <h2>Winding progress</h2>
+              <StatorView progress={status.winding} />
+            </section>
+          )}
+
           <section className="card">
             <h2>Wind wires</h2>
             <div className="row">
-              <button disabled={busy} onClick={() => startWire(0)}>
+              <button disabled={machineDisabled} onClick={() => startWire(0)}>
                 Wind wire 0
               </button>
-              <button disabled={busy} onClick={() => startWire(1)}>
+              <button disabled={machineDisabled} onClick={() => startWire(1)}>
                 Wind wire 1
               </button>
-              <button disabled={busy} onClick={() => startWire(2)}>
+              <button disabled={machineDisabled} onClick={() => startWire(2)}>
                 Wind wire 2
               </button>
-              <button disabled={busy} onClick={startContinuous}>
+              <button disabled={machineDisabled} onClick={startContinuous}>
                 Continuous winding
               </button>
             </div>
@@ -444,19 +467,19 @@ function App() {
                   if (e.key === "Enter") moveMotor();
                 }}
               />
-              <button disabled={busy} onClick={moveMotor}>
+              <button disabled={machineDisabled} onClick={moveMotor}>
                 Move
               </button>
             </div>
             <div className="row calibration-actions">
               <button
-                disabled={busy}
+                disabled={machineDisabled}
                 onClick={() => runCalibrationAction(api.moveToInitialPosition)}
               >
                 Move to initial position
               </button>
               <button
-                disabled={busy}
+                disabled={machineDisabled}
                 onClick={() => runCalibrationAction(api.moveToZeroPosition)}
               >
                 Move to zero position

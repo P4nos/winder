@@ -1,3 +1,4 @@
+import os
 import threading
 
 import serial
@@ -21,6 +22,10 @@ from .db import update_motor_position, update_motor_target, init_db
 from .position import get_motor0_target_winding_position
 
 
+class MachineOfflineError(serial.SerialException):
+    """The serial link to the machine is closed or was lost (e.g. power off)."""
+
+
 class Motor2State(Enum):
     TOP = 0
     BOTTOM = 1
@@ -41,7 +46,15 @@ class MotorPosition(BaseModel):
 
 class Wind:
 
-    def __init__(self, config_path, simulation=False, turns=None):
+    def __init__(self, config_path, simulation=False, turns=None, require_serial=True):
+        """
+        require_serial=False lets the object be created while the machine is
+        off/unplugged; call open_serial() once the port is back (the GUI's link
+        monitor does this).
+        """
+        self.require_serial = require_serial
+        self.ser = None
+        self.link_error = None  # why the serial link is down, for the GUI
         self.serial_lock = threading.RLock()
         self.motor_positions = [0, 0, 0, 0]
         self.motor2_pos = Motor2State.TOP
@@ -52,17 +65,37 @@ class Wind:
             MotorPosition(motor_id=i, position=0.0, timestamp=datetime.now())
             for i in range(4)
         ]
+        self.progress = {
+            "active": False,
+            "wire_idx": None,
+            "teeth_idx": None,
+            "step": None,
+            "clockwise": None,
+            "turn": 0,
+            "total_turns": self.turns,
+            "completed_teeth": [],
+        }
+
+    def _update_progress(self, **changes):
+        # Replace the whole dict so readers on other threads (the GUI status
+        # endpoint) always see a consistent snapshot without taking a lock.
+        self.progress = {**self.progress, **changes}
+
+    def get_progress(self):
+        return {
+            **self.progress,
+            "winding_config": self.winding_config,
+            "teeth_per_wire": self.num_of_tooth_to_wind,
+        }
 
     def load_config(self, config_path):
         self.config = load_config(config_path)
 
     def load_settings_from_config(self, simulation=False, turns=None):
         self.simulation = simulation
-        if not simulation:
-            baudrate = self.config.serial.baudrate
-            port = self.config.serial.port
-            self.ser = serial.Serial(port, baudrate)
-        else:
+        self.port = self.config.serial.port
+        self.baudrate = self.config.serial.baudrate
+        if simulation:
             self.conn = init_db()
             # reset motor positions in db
             for i in range(4):
@@ -113,11 +146,101 @@ class Wind:
             self.m3_slow_wind_torque = 0.03
             self.m3_pull_wire_torque = self.config.motor.M3.pull_wire_torque
 
+        if simulation:
+            self._send_pid_parameters()
+        elif self.require_serial:
+            self.open_serial()
+        else:
+            try:
+                self.open_serial()
+            except (serial.SerialException, OSError) as exc:
+                self.link_error = str(exc)
+                self.logger.warning(f"Machine offline, waiting for {self.port}: {exc}")
+
+    def _send_pid_parameters(self):
         # set PID parameters for M0, M1, M2 (M3 is torque control, no need to set PID parameters)
         for motor_id in range(3):
             self.set_pid_parameters(motor_id)
 
         self.logger.info("PID parameters set for M0, M1, M2")
+
+    def _reset_motion_state(self):
+        """
+        Forget host-side motion state. The firmware restarts its encoders at 0
+        on power-up, so after a reconnect the cached targets and any zero
+        offsets shifted during a run (continuous winding) are stale.
+        """
+        self.motor_positions = [0, 0, 0, 0]
+        self.motor2_pos = Motor2State.TOP
+        self.m1_zero = self.config.motor.M1.zero
+        self.m2_zero = self.config.motor.M2.zero
+        self.starts_at = self.config.winding.starts_at
+
+    @property
+    def link_up(self) -> bool:
+        if self.simulation:
+            return True
+        ser = self.ser
+        return ser is not None and ser.is_open
+
+    def port_present(self) -> bool:
+        """Whether the configured serial device currently exists (USB plugged in, board powered)."""
+        if os.path.exists(self.port):
+            return True
+        from serial.tools import list_ports  # Windows COM ports are not paths
+
+        return any(p.device == self.port for p in list_ports.comports())
+
+    def open_serial(self, verify=False):
+        """
+        Open the serial port and initialise the board. With verify=True, also
+        require every motor to answer a position query, so a board that is
+        still booting counts as not ready.
+        """
+        with self.serial_lock:
+            self.close_serial()
+            self.ser = serial.Serial(self.port, self.baudrate, timeout=1)
+            try:
+                self.ser.reset_input_buffer()
+                self._reset_motion_state()
+                self._send_pid_parameters()
+                if verify:
+                    for motor_id in range(4):
+                        self.get_motor_position(motor_id)
+            except Exception:
+                self.close_serial()
+                raise
+        self.logger.info(f"Serial port {self.port} open")
+
+    def close_serial(self):
+        with self.serial_lock:
+            ser, self.ser = self.ser, None
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:
+                    pass  # the device may already be gone
+
+    def _write(self, data: bytes):
+        with self.serial_lock:
+            if self.ser is None:
+                raise MachineOfflineError("Machine is offline (serial port closed)")
+            try:
+                self.ser.write(data)
+            except (serial.SerialException, OSError) as exc:
+                raise MachineOfflineError(f"Serial write failed: {exc}") from exc
+
+    def _read_line(self):
+        """Return the next line from the board, or None if nothing is waiting."""
+        ser = self.ser
+        if ser is None:
+            raise MachineOfflineError("Machine is offline (serial port closed)")
+        try:
+            if not ser.in_waiting:
+                return None
+            return ser.readline().decode("utf-8", errors="replace").rstrip()
+        except (serial.SerialException, OSError) as exc:
+            raise MachineOfflineError(f"Serial read failed: {exc}") from exc
 
     def calculate_motor_position_in_simulation(self, motor_id, timestamp=None):
         target_position = self.motor_positions[motor_id]
@@ -177,7 +300,7 @@ class Wind:
                 update_motor_position(self.conn, motor_id, motor_position_in_simulation)
 
         else:
-            self.ser.write(bytes(command, "utf-8"))
+            self._write(bytes(command, "utf-8"))
             self.logger.debug(command.strip())
 
         self.motor_positions[motor_id] = target
@@ -231,7 +354,7 @@ class Wind:
         """
         Stop all motors
         """
-        self.ser.write(b"ESTOP\n")
+        self._write(b"ESTOP\n")
         self.logger.info("ESTOP")
 
     def back_to_zero(self):
@@ -260,9 +383,11 @@ class Wind:
 
         while retries > 0:
             try:
-                self.ser.write(bytes(command + "\n", "utf-8"))
+                self._write(bytes(command + "\n", "utf-8"))
                 break
             except serial.SerialException:
+                if self.ser is None:
+                    raise  # port closed: retrying cannot help
                 retries -= 1
                 self.logger.exception(f"SerialException: Retrying... ({3 - retries}/3)")
                 sleep(1)
@@ -286,8 +411,9 @@ class Wind:
             # Response format: M<motor_id>P<position>
             start = time.monotonic()
             while True:
-                if self.ser.in_waiting:
-                    line = self.ser.readline().decode("utf-8").rstrip()
+                line = self._read_line()
+                if line is not None:
+                    self.logger.debug(f"RX {line}")
                     if len(line) > 2 and line[:3] == f"M{motor_id}P":
                         break
                 if time.monotonic() - start > 1.0:
@@ -443,7 +569,7 @@ class Wind:
         if self.simulation:
             self.logger.debug(f"Simulation mode: {command.strip()}")
         else:
-            self.ser.write(bytes(command, "utf-8"))
+            self._write(bytes(command, "utf-8"))
             self.logger.debug(command.strip())
 
     def get_motor_pid_parameters(self, motor_id):
@@ -466,8 +592,8 @@ class Wind:
 
             # Response format: M<motor_id>I<vP>,<vI>,<vD>,<pP>,<voltageLimit>,<velocityLimit>,<lpfTf>
             while True:
-                if self.ser.in_waiting:
-                    line = self.ser.readline().decode("utf-8").rstrip()
+                line = self._read_line()
+                if line is not None:
                     if len(line) > 2 and line[:3] == f"M{motor_id}I":
                         break
             params = line.split("I")[1].split(",")
@@ -530,7 +656,23 @@ class Wind:
             return current_motor2_pos + self.m2_angle_to_prevent_collision
         return current_motor2_pos
 
+    def _update_turn(self, init_motor2_pos, motor2_pos):
+        # One full motor2 revolution is one turn of wire around the tooth.
+        # The target can include an extra half turn to park the wire on the
+        # correct side, so clamp to the configured turn count.
+        turn = int(abs(motor2_pos - init_motor2_pos) // (math.pi * 2))
+        turn = min(turn, self.turns)
+        if turn != self.progress["turn"]:
+            self._update_progress(turn=turn)
+
     def wind_wire(self, teeth_idx: int, clockwise, wind_idx):
+        self._update_progress(
+            teeth_idx=teeth_idx,
+            step=wind_idx,
+            clockwise=clockwise,
+            turn=0,
+            total_turns=self.turns,
+        )
         # rotate motor1
         self.move_to_teeth(teeth_idx)
         self.set_wire_tension(0.5)
@@ -548,6 +690,7 @@ class Wind:
         k = 1.0
         while True:
             motor2_pos = self.get_motor_position(2)
+            self._update_turn(init_motor2_pos, motor2_pos)
             sleep(0.03)
             if (
                 abs(motor2_pos - prev_motor2_pos) >= math.pi * k - 0.01
@@ -566,6 +709,10 @@ class Wind:
                 break
 
         self.move_motor_and_wait(2, target_motor2_pos, 0.1)
+        self._update_progress(
+            turn=self.turns,
+            completed_teeth=self.progress["completed_teeth"] + [teeth_idx],
+        )
 
         self.logger.info(f"Winding teeth {teeth_idx} done")
 
@@ -586,6 +733,22 @@ class Wind:
     def wind(self, wire_idx: int):
         self.logger.info(f"Start winding wire {wire_idx}")
         start_time = time.perf_counter()
+        # Forget this wire's earlier progress (a re-wind) but keep other wires',
+        # and count teeth before `starts_at` as already wound.
+        wire_teeth = self.teeth_index_matrix[wire_idx]
+        completed = [
+            t for t in self.progress["completed_teeth"] if t not in wire_teeth
+        ] + wire_teeth[: self.starts_at]
+        self._update_progress(
+            active=True,
+            wire_idx=wire_idx,
+            teeth_idx=None,
+            step=None,
+            clockwise=None,
+            turn=0,
+            total_turns=self.turns,
+            completed_teeth=completed,
+        )
         try:
             start_teeth_idx = self.get_start_teeth_idx(wire_idx)
             self.move_to_teeth(start_teeth_idx)
@@ -612,7 +775,10 @@ class Wind:
                 self.wind_wire(teeth_idx, clockwise, i)
 
             self.logger.info(f"Winding wire {wire_idx} done")
+            self._update_progress(teeth_idx=None, step=None, clockwise=None)
         finally:
+            # On error/estop the current tooth stays set, showing where it stopped.
+            self._update_progress(active=False)
             elapsed_seconds = time.perf_counter() - start_time
             self.logger.info(
                 f"Wire {wire_idx} winding process time: {elapsed_seconds:.2f}s ({elapsed_seconds / 60:.2f}min)"
@@ -668,7 +834,7 @@ class Wind:
 
     def close(self):
         if not self.simulation:
-            self.ser.close()
+            self.close_serial()
         else:
             self.conn.close()
             self.logger.info("Connection closed")

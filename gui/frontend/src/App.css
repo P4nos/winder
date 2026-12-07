@@ -85,6 +85,26 @@
   background: #198754;
 }
 
+.connection-state.offline::before {
+  background: #f59f00;
+}
+
+.offline-banner {
+  border-color: #f59f00;
+  background: rgba(245, 159, 0, 0.1);
+}
+
+.offline-banner h2 {
+  margin-top: 0;
+}
+
+.offline-banner .link-error {
+  margin-bottom: 0;
+  font-size: 0.8rem;
+  opacity: 0.7;
+  font-family: ui-monospace, monospace;
+}
+
 .container {
   width: 100%;
   max-width: 900px;
@@ -300,4 +320,214 @@ button:disabled {
   .container {
     padding-top: 1.25rem;
   }
+}
+
+/* Stator progress view */
+.stator-view {
+  --phase-A: #e03131;
+  --phase-B: #2f9e44;
+  --phase-C: #1c7ed6;
+  --active-tooth: #f59f00;
+  display: flex;
+  gap: 1.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.stator-view svg {
+  width: 100%;
+  max-width: 320px;
+  height: auto;
+  flex: 0 1 320px;
+}
+
+.stator-yoke {
+  fill: rgba(128, 128, 128, 0.18);
+  stroke: rgba(128, 128, 128, 0.5);
+}
+
+.stator-bore {
+  fill: Canvas;
+  stroke: rgba(128, 128, 128, 0.35);
+}
+
+.tooth path {
+  stroke-width: 1.5;
+  transition: fill-opacity 200ms ease;
+}
+
+.tooth.phase-A { --phase: var(--phase-A); }
+.tooth.phase-B { --phase: var(--phase-B); }
+.tooth.phase-C { --phase: var(--phase-C); }
+
+.tooth path {
+  fill: var(--phase);
+  stroke: var(--phase);
+}
+
+.tooth.pending path {
+  fill: none;
+}
+
+.tooth.done path {
+  fill-opacity: 1;
+}
+
+.tooth.current path {
+  fill-opacity: 0.45;
+  stroke: var(--active-tooth);
+  stroke-width: 3;
+  filter: drop-shadow(0 0 4px var(--active-tooth));
+  animation: tooth-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes tooth-pulse {
+  50% {
+    fill-opacity: 0.15;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tooth.current path {
+    animation: none;
+  }
+}
+
+.stator-ring,
+.stator-ring text {
+  transform-box: view-box;
+  transition: transform 600ms ease-in-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stator-ring,
+  .stator-ring text {
+    transition: none;
+  }
+}
+
+.tooth-zero-dot {
+  fill: CanvasText;
+  opacity: 0.6;
+}
+
+.twelve-marker {
+  fill: CanvasText;
+  opacity: 0.75;
+}
+
+.tooth text {
+  fill: var(--phase);
+  font-weight: 700;
+}
+
+.tooth.current text {
+  fill: var(--active-tooth);
+}
+
+.turn-ring {
+  fill: none;
+  stroke: var(--button-bg);
+  stroke-width: 4;
+  stroke-linecap: round;
+  transition: stroke-dasharray 300ms ease;
+}
+
+.stator-headline {
+  fill: CanvasText;
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.stator-subline {
+  fill: CanvasText;
+  opacity: 0.7;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stator-details {
+  flex: 1 1 220px;
+}
+
+.completion {
+  margin-bottom: 1rem;
+}
+
+.completion-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.35rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.completion-track {
+  --phase: var(--button-bg);
+  height: 0.6rem;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.2);
+  overflow: hidden;
+}
+
+.completion-track.phase-A { --phase: var(--phase-A); }
+.completion-track.phase-B { --phase: var(--phase-B); }
+.completion-track.phase-C { --phase: var(--phase-C); }
+
+.completion-fill {
+  height: 100%;
+  background: var(--phase);
+  transition: width 300ms ease;
+}
+
+.completion-overall {
+  margin: 0.35rem 0 0;
+  font-size: 0.8rem;
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+
+.stator-details dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 1rem;
+  margin: 0 0 1rem;
+}
+
+.stator-details dt {
+  opacity: 0.7;
+}
+
+.stator-details dd {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.stator-legend {
+  display: flex;
+  gap: 1rem;
+  list-style: none;
+  padding: 0;
+  margin: 0 0 0.5rem;
+}
+
+.stator-legend .swatch {
+  display: inline-block;
+  width: 0.8rem;
+  height: 0.8rem;
+  border-radius: 2px;
+  vertical-align: -0.1rem;
+  background: var(--phase);
+}
+
+.swatch.phase-A { --phase: var(--phase-A); }
+.swatch.phase-B { --phase: var(--phase-B); }
+.swatch.phase-C { --phase: var(--phase-C); }
+
+.stator-hint {
+  margin: 0;
+  font-size: 0.8rem;
+  opacity: 0.65;
 }

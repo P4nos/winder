@@ -15,11 +15,30 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 
 export interface StatusResponse {
   connected: boolean;
+  /** null when not connected; false while the machine is off/unplugged (it reconnects automatically). */
+  machine_online: boolean | null;
+  link_error: string | null;
   state: "idle" | "awaiting_confirmation" | "running" | "done" | "error";
   operation: string | null;
   message: string;
   error: string | null;
   positions: Record<"M0" | "M1" | "M2" | "M3", number> | null;
+  winding: WindingProgress | null;
+}
+
+export interface WindingProgress {
+  active: boolean;
+  wire_idx: number | null;
+  teeth_idx: number | null;
+  /** Position of the current tooth within its wire's sequence (0-based). */
+  step: number | null;
+  clockwise: boolean | null;
+  turn: number;
+  total_turns: number;
+  completed_teeth: number[];
+  /** One letter per tooth: A/B/C = phase, lowercase = clockwise. */
+  winding_config: string;
+  teeth_per_wire: number;
 }
 
 export interface PrecheckResponse {
