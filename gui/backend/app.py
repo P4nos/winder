@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 import traceback
 import yaml
 from enum import Enum
@@ -98,8 +99,15 @@ class AppState:
 
     def to_dict(self):
         with self.lock:
+            wind = self.wind
             return {
-                "connected": self.wind is not None,
+                "connected": wind is not None,
+                # False while the machine is powered off/unplugged; the link
+                # monitor reopens the port when it comes back.
+                "machine_online": wind.link_up if wind is not None else None,
+                "link_error": (
+                    wind.link_error if wind is not None and not wind.link_up else None
+                ),
                 "state": self.op_state.value,
                 "operation": self.operation,
                 "message": self.message,
@@ -138,9 +146,88 @@ class MoveMotorRequest(BaseModel):
 
 
 def _get_wind() -> Wind:
-    if state.wind is None:
+    wind = state.wind
+    if wind is None:
         raise HTTPException(status_code=503, detail="Machine not connected yet")
-    return state.wind
+    if not wind.link_up:
+        raise HTTPException(
+            status_code=503,
+            detail="Machine is off or unplugged. It will reconnect automatically when it is back.",
+        )
+    return wind
+
+
+# --- Serial link monitor -----------------------------------------------------
+# Lets the machine be switched off and on without Disconnect/Connect in the
+# GUI: when the USB serial device disappears the port is closed, and when it
+# reappears (and has been there long enough for the board to boot) it is
+# reopened and re-initialised. It never touches the port during an operation.
+
+LINK_CHECK_INTERVAL_S = 1.0
+LINK_SETTLE_S = 2.0
+_link_monitor_started = False
+_link_monitor_lock = threading.Lock()
+
+
+def _link_monitor():
+    present_since = None
+    while True:
+        time.sleep(LINK_CHECK_INTERVAL_S)
+        wind = state.wind
+        if wind is None or wind.simulation:
+            present_since = None
+            continue
+        with state.lock:
+            if state.op_state == OperationState.RUNNING:
+                continue
+        try:
+            present = wind.port_present()
+        except Exception:
+            present = False
+
+        if wind.link_up:
+            present_since = None
+            if not present:
+                wind.close_serial()
+                wind.link_error = "Serial device disappeared"
+                wind.logger.warning(f"Machine went offline ({wind.port} disappeared)")
+                with state.lock:
+                    if state.wind is wind:
+                        state.message = "Machine is off or unplugged, waiting for it."
+            continue
+
+        if not present:
+            present_since = None
+            continue
+        now = time.monotonic()
+        if present_since is None:
+            present_since = now
+            continue
+        if now - present_since < LINK_SETTLE_S:
+            continue
+        try:
+            wind.open_serial(verify=True)
+        except Exception as exc:
+            wind.link_error = f"Machine not ready: {exc}"
+            wind.logger.info(wind.link_error)
+            present_since = now  # give it another settle period
+            continue
+        with state.lock:
+            if state.wind is not wind:
+                # Disconnected while we were reopening: undo.
+                wind.close_serial()
+                continue
+            wind.link_error = None
+            state.message = "Machine reconnected. Positions reset to the power-on zero."
+        wind.logger.info("Machine reconnected")
+
+
+def _ensure_link_monitor():
+    global _link_monitor_started
+    with _link_monitor_lock:
+        if not _link_monitor_started:
+            threading.Thread(target=_link_monitor, daemon=True).start()
+            _link_monitor_started = True
 
 
 @app.get("/api/config-path")
@@ -214,7 +301,9 @@ def connect(body: ConnectRequest):
             raise HTTPException(status_code=400, detail="Already connected")
     config_path = body.config_path or _default_config_path()
     try:
-        wind = Wind(config_path, simulation=body.simulation)
+        # Hardware: connect even if the machine is off; the link monitor opens
+        # the port once it appears.
+        wind = Wind(config_path, simulation=body.simulation, require_serial=False)
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Failed to connect using '{config_path}': {exc}"
@@ -223,7 +312,12 @@ def connect(body: ConnectRequest):
         state.wind = wind
         state.config_path = config_path
         state.op_state = OperationState.IDLE
-        state.message = "Connected"
+        state.message = (
+            "Connected"
+            if wind.link_up
+            else "Connected. Waiting for the machine to be switched on."
+        )
+    _ensure_link_monitor()
     return {
         "status": "connected",
         "simulation": body.simulation,
@@ -250,7 +344,7 @@ def status():
     # Progress is plain in-memory state (no serial I/O), so it is safe to read
     # while a winding operation is running.
     body["winding"] = wind.get_progress() if wind is not None else None
-    if wind is None or state.op_state == OperationState.RUNNING:
+    if wind is None or not wind.link_up or state.op_state == OperationState.RUNNING:
         body["positions"] = None
         return body
 

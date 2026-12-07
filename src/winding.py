@@ -1,3 +1,4 @@
+import os
 import threading
 
 import serial
@@ -21,6 +22,10 @@ from .db import update_motor_position, update_motor_target, init_db
 from .position import get_motor0_target_winding_position
 
 
+class MachineOfflineError(serial.SerialException):
+    """The serial link to the machine is closed or was lost (e.g. power off)."""
+
+
 class Motor2State(Enum):
     TOP = 0
     BOTTOM = 1
@@ -41,7 +46,15 @@ class MotorPosition(BaseModel):
 
 class Wind:
 
-    def __init__(self, config_path, simulation=False, turns=None):
+    def __init__(self, config_path, simulation=False, turns=None, require_serial=True):
+        """
+        require_serial=False lets the object be created while the machine is
+        off/unplugged; call open_serial() once the port is back (the GUI's link
+        monitor does this).
+        """
+        self.require_serial = require_serial
+        self.ser = None
+        self.link_error = None  # why the serial link is down, for the GUI
         self.serial_lock = threading.RLock()
         self.motor_positions = [0, 0, 0, 0]
         self.motor2_pos = Motor2State.TOP
@@ -80,11 +93,9 @@ class Wind:
 
     def load_settings_from_config(self, simulation=False, turns=None):
         self.simulation = simulation
-        if not simulation:
-            baudrate = self.config.serial.baudrate
-            port = self.config.serial.port
-            self.ser = serial.Serial(port, baudrate)
-        else:
+        self.port = self.config.serial.port
+        self.baudrate = self.config.serial.baudrate
+        if simulation:
             self.conn = init_db()
             # reset motor positions in db
             for i in range(4):
@@ -135,11 +146,101 @@ class Wind:
             self.m3_slow_wind_torque = 0.03
             self.m3_pull_wire_torque = self.config.motor.M3.pull_wire_torque
 
+        if simulation:
+            self._send_pid_parameters()
+        elif self.require_serial:
+            self.open_serial()
+        else:
+            try:
+                self.open_serial()
+            except (serial.SerialException, OSError) as exc:
+                self.link_error = str(exc)
+                self.logger.warning(f"Machine offline, waiting for {self.port}: {exc}")
+
+    def _send_pid_parameters(self):
         # set PID parameters for M0, M1, M2 (M3 is torque control, no need to set PID parameters)
         for motor_id in range(3):
             self.set_pid_parameters(motor_id)
 
         self.logger.info("PID parameters set for M0, M1, M2")
+
+    def _reset_motion_state(self):
+        """
+        Forget host-side motion state. The firmware restarts its encoders at 0
+        on power-up, so after a reconnect the cached targets and any zero
+        offsets shifted during a run (continuous winding) are stale.
+        """
+        self.motor_positions = [0, 0, 0, 0]
+        self.motor2_pos = Motor2State.TOP
+        self.m1_zero = self.config.motor.M1.zero
+        self.m2_zero = self.config.motor.M2.zero
+        self.starts_at = self.config.winding.starts_at
+
+    @property
+    def link_up(self) -> bool:
+        if self.simulation:
+            return True
+        ser = self.ser
+        return ser is not None and ser.is_open
+
+    def port_present(self) -> bool:
+        """Whether the configured serial device currently exists (USB plugged in, board powered)."""
+        if os.path.exists(self.port):
+            return True
+        from serial.tools import list_ports  # Windows COM ports are not paths
+
+        return any(p.device == self.port for p in list_ports.comports())
+
+    def open_serial(self, verify=False):
+        """
+        Open the serial port and initialise the board. With verify=True, also
+        require every motor to answer a position query, so a board that is
+        still booting counts as not ready.
+        """
+        with self.serial_lock:
+            self.close_serial()
+            self.ser = serial.Serial(self.port, self.baudrate, timeout=1)
+            try:
+                self.ser.reset_input_buffer()
+                self._reset_motion_state()
+                self._send_pid_parameters()
+                if verify:
+                    for motor_id in range(4):
+                        self.get_motor_position(motor_id)
+            except Exception:
+                self.close_serial()
+                raise
+        self.logger.info(f"Serial port {self.port} open")
+
+    def close_serial(self):
+        with self.serial_lock:
+            ser, self.ser = self.ser, None
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:
+                    pass  # the device may already be gone
+
+    def _write(self, data: bytes):
+        with self.serial_lock:
+            if self.ser is None:
+                raise MachineOfflineError("Machine is offline (serial port closed)")
+            try:
+                self.ser.write(data)
+            except (serial.SerialException, OSError) as exc:
+                raise MachineOfflineError(f"Serial write failed: {exc}") from exc
+
+    def _read_line(self):
+        """Return the next line from the board, or None if nothing is waiting."""
+        ser = self.ser
+        if ser is None:
+            raise MachineOfflineError("Machine is offline (serial port closed)")
+        try:
+            if not ser.in_waiting:
+                return None
+            return ser.readline().decode("utf-8", errors="replace").rstrip()
+        except (serial.SerialException, OSError) as exc:
+            raise MachineOfflineError(f"Serial read failed: {exc}") from exc
 
     def calculate_motor_position_in_simulation(self, motor_id, timestamp=None):
         target_position = self.motor_positions[motor_id]
@@ -199,7 +300,7 @@ class Wind:
                 update_motor_position(self.conn, motor_id, motor_position_in_simulation)
 
         else:
-            self.ser.write(bytes(command, "utf-8"))
+            self._write(bytes(command, "utf-8"))
             self.logger.debug(command.strip())
 
         self.motor_positions[motor_id] = target
@@ -253,7 +354,7 @@ class Wind:
         """
         Stop all motors
         """
-        self.ser.write(b"ESTOP\n")
+        self._write(b"ESTOP\n")
         self.logger.info("ESTOP")
 
     def back_to_zero(self):
@@ -282,9 +383,11 @@ class Wind:
 
         while retries > 0:
             try:
-                self.ser.write(bytes(command + "\n", "utf-8"))
+                self._write(bytes(command + "\n", "utf-8"))
                 break
             except serial.SerialException:
+                if self.ser is None:
+                    raise  # port closed: retrying cannot help
                 retries -= 1
                 self.logger.exception(f"SerialException: Retrying... ({3 - retries}/3)")
                 sleep(1)
@@ -308,8 +411,8 @@ class Wind:
             # Response format: M<motor_id>P<position>
             start = time.monotonic()
             while True:
-                if self.ser.in_waiting:
-                    line = self.ser.readline().decode("utf-8").rstrip()
+                line = self._read_line()
+                if line is not None:
                     self.logger.debug(f"RX {line}")
                     if len(line) > 2 and line[:3] == f"M{motor_id}P":
                         break
@@ -466,7 +569,7 @@ class Wind:
         if self.simulation:
             self.logger.debug(f"Simulation mode: {command.strip()}")
         else:
-            self.ser.write(bytes(command, "utf-8"))
+            self._write(bytes(command, "utf-8"))
             self.logger.debug(command.strip())
 
     def get_motor_pid_parameters(self, motor_id):
@@ -489,8 +592,8 @@ class Wind:
 
             # Response format: M<motor_id>I<vP>,<vI>,<vD>,<pP>,<voltageLimit>,<velocityLimit>,<lpfTf>
             while True:
-                if self.ser.in_waiting:
-                    line = self.ser.readline().decode("utf-8").rstrip()
+                line = self._read_line()
+                if line is not None:
                     if len(line) > 2 and line[:3] == f"M{motor_id}I":
                         break
             params = line.split("I")[1].split(",")
@@ -731,7 +834,7 @@ class Wind:
 
     def close(self):
         if not self.simulation:
-            self.ser.close()
+            self.close_serial()
         else:
             self.conn.close()
             self.logger.info("Connection closed")

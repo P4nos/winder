@@ -15,6 +15,9 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 
 export interface StatusResponse {
   connected: boolean;
+  /** null when not connected; false while the machine is off/unplugged (it reconnects automatically). */
+  machine_online: boolean | null;
+  link_error: string | null;
   state: "idle" | "awaiting_confirmation" | "running" | "done" | "error";
   operation: string | null;
   message: string;

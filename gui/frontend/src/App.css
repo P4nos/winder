@@ -85,6 +85,26 @@
   background: #198754;
 }
 
+.connection-state.offline::before {
+  background: #f59f00;
+}
+
+.offline-banner {
+  border-color: #f59f00;
+  background: rgba(245, 159, 0, 0.1);
+}
+
+.offline-banner h2 {
+  margin-top: 0;
+}
+
+.offline-banner .link-error {
+  margin-bottom: 0;
+  font-size: 0.8rem;
+  opacity: 0.7;
+  font-family: ui-monospace, monospace;
+}
+
 .container {
   width: 100%;
   max-width: 900px;
